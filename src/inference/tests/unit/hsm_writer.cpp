@@ -7,14 +7,13 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <ostream>
 #include <string>
 #include <vector>
 
 // IWriter-interface-level tests only - no concrete IWriter implementation (e.g. DeferredWriter) is used
 // here; a mock stands in wherever one is needed. Tests exercising a real implementation's behavior
 // belong in that implementation's own test file (e.g. hsm_deferred_writer.cpp for DeferredWriter).
-#include "openvino/runtime/hsm_weights.hpp"
-
 namespace ov::test {
 namespace hsm = ov::runtime::hsm;
 
@@ -47,43 +46,44 @@ public:
 
 }  // namespace
 
-// --- add_sections() - IWriter's one concrete (non-pure-virtual) member ---
+// --- SinkStreamBuf ---
 
-TEST(HsmWriterTest, weights_encoder_can_be_registered_with_alignment) {
-    const std::vector<std::byte> weights{
-        std::byte{0x00},
-        std::byte{0x01},
-        std::byte{0x7F},
-        std::byte{0x80},
-        std::byte{0xFE},
-        std::byte{0xFF},
-    };
+TEST(HsmSinkStreamBufTest, forwards_writes_in_order) {
+    std::string written;
+    hsm::SinkStreamBuf buf{[&written](ov::util::MemoryView chunk) {
+        written.append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+    }};
+    std::ostream out{&buf};
 
-    MockIWriter writer;
-    EXPECT_CALL(writer, add_section(hsm::any_device_id, _, weights.size(), A<hsm::SectionEncoderPtr>(), _))
-        .WillOnce([&](hsm::DeviceId,
-                      hsm::SectionTagReserved tag,
-                      size_t size,
-                      hsm::SectionEncoderPtr encoder,
-                      hsm::SectionAlignment align) {
-            EXPECT_EQ(tag.tag.id(), hsm::weights);
-            EXPECT_TRUE(tag.is_pointer());
-            EXPECT_EQ(align.offset_align, 64u);
-            EXPECT_EQ(align.size_align, 16u);
-            EXPECT_EQ(size, weights.size());
-            encoder->encode([&](ov::util::MemoryView payload) {
-                EXPECT_EQ(payload.data(), weights.data());
-                EXPECT_EQ(payload.size(), weights.size());
-            });
-            return true;
-        });
+    out << "ab" << 'c';
+    out.write("de", 2);
 
-    ASSERT_TRUE(writer.add_section(hsm::any_device_id,
-                                   hsm::weights_tag,
-                                   weights.size(),
-                                   hsm::encode_weights({weights.data(), weights.size()}),
-                                   {/*offset_align=*/64, /*size_align=*/16}));
+    EXPECT_TRUE(out.good());
+    EXPECT_EQ(written, "abcde");
+    EXPECT_EQ(buf.size(), 5u);
 }
+
+TEST(HsmSinkStreamBufTest, empty_sink_only_counts) {
+    hsm::SinkStreamBuf buf;
+    std::ostream out{&buf};
+
+    out << "abc";
+
+    EXPECT_TRUE(out.good());
+    EXPECT_EQ(buf.size(), 3u);
+}
+
+TEST(HsmSinkStreamBufTest, reports_position_but_does_not_seek) {
+    hsm::SinkStreamBuf buf;
+    std::ostream out{&buf};
+    out << "abc";
+
+    EXPECT_EQ(out.tellp(), std::streampos{3});
+    out.seekp(0);
+    EXPECT_TRUE(out.fail());
+}
+
+// --- add_sections() - IWriter's one concrete (non-pure-virtual) member ---
 
 TEST(HsmWriterTest, add_sections_dispatches_to_each_non_null_handler_once_in_order) {
     MockIWriter writer;
